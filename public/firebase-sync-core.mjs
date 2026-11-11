@@ -100,6 +100,50 @@ export function progressDisciplineId(disciplineKey) {
   return encodeURIComponent(normalizeDiscipline(disciplineKey) || "SEM_DISCIPLINA");
 }
 
+// Keep the original v4 document as history. New writes use bounded blocks in
+// the same collection, so the existing deployed rules continue to apply.
+export function progressStorageIds(disciplineKey, activityId) {
+  const prefix = progressDisciplineId(disciplineKey);
+  return [
+    `${prefix}--part-${bucketId(activityId)}`,
+    `${prefix}--activity-${encodeURIComponent(String(activityId))}`,
+  ];
+}
+
+export function upsertProgressEntries(currentEntries, value) {
+  const entries = new Map((Array.isArray(currentEntries) ? currentEntries : [])
+    .filter((entry) => entry?.activityId)
+    .map((entry) => [String(entry.activityId), entry]));
+  entries.set(String(value.activityId), value);
+  const result = Array.from(entries.values());
+  // Leave ample room below Firestore's document byte limit and rule count.
+  if (result.length > 200 || new TextEncoder().encode(JSON.stringify(result)).length > 450000) return null;
+  return result;
+}
+
+export function mergeProgressDocuments(documents, schema) {
+  const latest = new Map();
+  const versions = new Map();
+  for (const [id, data] of documents) {
+    const entries = schema >= 3 ? (Array.isArray(data.entries) ? data.entries : []) : [data];
+    const documentTime = data.updatedAt?.toMillis?.() || Date.parse(data.updatedAt) || 0;
+    for (const value of entries) {
+      if (!value?.activityId) continue;
+      const activityId = String(value.activityId);
+      const entryTime = value.updatedAt?.toMillis?.() || Date.parse(value.updatedAt) || documentTime;
+      const version = { time: entryTime, shard: id.includes("--part-") || id.includes("--activity-"), id };
+      const previous = versions.get(activityId);
+      if (!previous || version.time > previous.time
+        || (version.time === previous.time && Number(version.shard) > Number(previous.shard))
+        || (version.time === previous.time && version.shard === previous.shard && id > previous.id)) {
+        latest.set(activityId, value);
+        versions.set(activityId, version);
+      }
+    }
+  }
+  return latest;
+}
+
 export function buildBuckets(items) {
   const buckets = new Map();
   (Array.isArray(items) ? items : []).forEach((item, position) => {

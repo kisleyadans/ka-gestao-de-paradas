@@ -102,6 +102,6 @@ export function clientPage(source, client) {
   return scopeClientStorage(source, client.id)
     .replace(/<title>[\s\S]*?<\/title>/i, () => `<title>${title}</title>`)
     .replace(/(src=["'])\/?shared-sync\.js(?:\?[^"']*)?(["'])/g,
-      `$1./shared-sync.js?v=client-${client.id}-20261016$2`)
+      `$1./shared-sync.js?v=client-${client.id}-20261111-progress-blocks-1$2`)
     .replace("</body>", `${brandScript}\n</body>`);
 }

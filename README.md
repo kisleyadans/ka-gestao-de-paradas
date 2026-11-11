@@ -44,6 +44,12 @@ O e-mail é gerado pelo nome normalizado da disciplina: `Elétrica` usa
 disciplina e grava progresso, status e observação em `ka_discipline_progress_v2`.
 Essas contas e senhas devem ser criadas uma vez em **Firebase Authentication > Users**.
 
+No modo econômico v4, novos avanços são gravados em blocos de até 200 registros,
+com limite adicional de tamanho. Blocos cheios usam um documento individual de
+continuação. O documento original da disciplina permanece como histórico; a
+leitura combina os documentos e usa o avanço mais recente de cada atividade.
+Essa correção usa a coleção v4 e as regras já existentes, sem migração da base.
+
 ## Publicação pelo GitHub
 
 O site estático é publicado pelo GitHub Pages quando a branch `main` é atualizada.

@@ -29,6 +29,7 @@ import {
   collectActivityChanges,
   confirmActivityChanges,
   mergeSharedState,
+  mergeProgressDocuments,
   bucketId,
   buildBuckets,
   clone,
@@ -38,11 +39,13 @@ import {
   normalizeDiscipline,
   progressDisciplineId,
   progressGroupId,
+  progressStorageIds,
   resolveActivityChange,
   same,
   sharedPart,
   splitActivityChanges,
-} from "./firebase-sync-core.mjs?v=20260809-progress-split-1";
+  upsertProgressEntries,
+} from "./firebase-sync-core.mjs?v=20261111-progress-blocks-1";
 import {
   ECONOMIC_FULL_REFRESH_MS,
   ECONOMIC_REFRESH_MS,
@@ -111,7 +114,7 @@ import {
   let refreshing = false;
   let lastBucketTimestamp = null;
   let lastProgressTimestamp = null;
-  let progressDocumentOwners = new Map();
+  let progressDocuments = new Map();
   let readBudget = { serverReads: 0, queries: 0, cacheLoads: 0, lastRefreshAt: 0 };
   let firstServerRefreshComplete = false;
 
@@ -662,24 +665,28 @@ import {
         if (progressSchema < 3) return;
         const discipline = change.base?.disciplina || "";
         const key = normalizeDiscipline(discipline);
-        const groupedDoc = progressSchema >= 4
-          ? doc(disciplineProgressRef, progressDisciplineId(key))
-          : doc(progressGroupsRef, progressGroupId(key, change.id));
-        await runTransaction(db, async (transaction) => {
-          const snapshot = await transaction.get(groupedDoc);
-          if (!snapshot.exists()) return;
-          const current = snapshot.data();
-          const entries = (Array.isArray(current.entries) ? current.entries : [])
-            .filter((entry) => String(entry?.activityId) !== String(change.id));
-          if (entries.length === 0) transaction.delete(groupedDoc);
-          else transaction.set(groupedDoc, {
-            ...current,
-            entries,
-            updatedAt: serverTimestamp(),
-            updatedBy: operatorName,
-            editorSessionId,
+        const documentIds = progressSchema >= 4
+          ? new Set([progressDisciplineId(key), ...progressStorageIds(key, change.id),
+            ...Array.from(progressDocuments).filter(([, value]) =>
+              value.entries?.some((entry) => String(entry.activityId) === String(change.id))).map(([id]) => id)])
+          : new Set([progressGroupId(key, change.id)]);
+        for (const documentId of documentIds) {
+          const groupedDoc = doc(progressSchema >= 4 ? disciplineProgressRef : progressGroupsRef, documentId);
+          await runTransaction(db, async (transaction) => {
+            const snapshot = await transaction.get(groupedDoc);
+            if (!snapshot.exists()) return;
+            const current = snapshot.data();
+            const entries = (Array.isArray(current.entries) ? current.entries : [])
+              .filter((entry) => String(entry?.activityId) !== String(change.id));
+            transaction.set(groupedDoc, {
+              ...current,
+              entries,
+              updatedAt: serverTimestamp(),
+              updatedBy: operatorName,
+              editorSessionId,
+            });
           });
-        });
+        }
       }));
     }
     return result;
@@ -853,8 +860,9 @@ import {
       throw new Error("O t\u00e9rmino real n\u00e3o pode ser anterior ao in\u00edcio real");
     }
     const useGroupedProgress = progressSchema >= 3;
+    const storageIds = progressStorageIds(expectedKey, activity.id);
     const progressDoc = progressSchema >= 4
-      ? doc(disciplineProgressRef, progressDisciplineId(expectedKey))
+      ? doc(disciplineProgressRef, storageIds[0])
       : useGroupedProgress
         ? doc(progressGroupsRef, progressGroupId(expectedKey, activity.id))
         : doc(legacyProgressRef, encodeURIComponent(String(activity.id)));
@@ -876,17 +884,24 @@ import {
     try {
       await runTransaction(db, async (transaction) => {
         if (useGroupedProgress) {
-          const snapshot = await transaction.get(progressDoc);
+          const dedicatedDoc = progressSchema >= 4 ? doc(disciplineProgressRef, storageIds[1]) : null;
+          const [snapshot, dedicatedSnapshot] = await Promise.all([
+            transaction.get(progressDoc),
+            dedicatedDoc ? transaction.get(dedicatedDoc) : Promise.resolve(null),
+          ]);
           const current = snapshot.exists() ? snapshot.data() : {};
-          const entries = new Map((Array.isArray(current.entries) ? current.entries : [])
-            .filter((entry) => entry?.activityId)
-            .map((entry) => [String(entry.activityId), entry]));
-          entries.set(String(activity.id), progressValue);
-          transaction.set(progressDoc, {
+          let targetDoc = progressDoc;
+          let entries = upsertProgressEntries(current.entries, progressValue);
+          if (dedicatedDoc && (dedicatedSnapshot.exists() || !entries)) {
+            targetDoc = dedicatedDoc;
+            entries = upsertProgressEntries(dedicatedSnapshot.exists() ? dedicatedSnapshot.data().entries : [], progressValue);
+          }
+          if (!entries) throw new Error("O bloco de avanços está cheio; os dados atuais foram preservados.");
+          transaction.set(targetDoc, {
             disciplineKey: expectedKey,
             disciplineName: String(activity.disciplina || ""),
             editorEmail: expectedEmail,
-            entries: Array.from(entries.values()),
+            entries,
             updatedBy: updater,
             editorSessionId: progressValue.editorSessionId,
             updatedAt: serverTimestamp(),
@@ -1062,27 +1077,13 @@ import {
   function mergeProgressSnapshot(snapshot, schema, replace) {
     if (replace) {
       remoteProgress = new Map();
-      progressDocumentOwners = new Map();
+      progressDocuments = new Map();
     }
     snapshot.forEach((item) => {
-      const owner = `${schema}:${item.id}`;
-      Array.from(progressDocumentOwners.entries()).forEach(([activityId, documentOwner]) => {
-        if (documentOwner === owner) {
-          progressDocumentOwners.delete(activityId);
-          remoteProgress.delete(activityId);
-        }
-      });
-      const values = schema >= 3
-        ? (Array.isArray(item.data()?.entries) ? item.data().entries : [])
-        : [item.data()];
-      values.forEach((data) => {
-        if (!data?.activityId) return;
-        const activityId = String(data.activityId);
-        remoteProgress.set(activityId, data);
-        progressDocumentOwners.set(activityId, owner);
-      });
+      progressDocuments.set(item.id, item.data());
       lastProgressTimestamp = newestTimestamp(lastProgressTimestamp, item.data()?.updatedAt);
     });
+    remoteProgress = mergeProgressDocuments(progressDocuments, schema);
     progressRevision += 1;
   }
 
