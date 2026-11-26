@@ -5537,6 +5537,13 @@ setTimeout(()=>{
     if(!hint) return;
     const email = disciplina && typeof window.kaDisciplineEmail==='function' ? window.kaDisciplineEmail(disciplina) : '';
     hint.textContent = email ? 'Conta local desta disciplina: '+email : 'Entre com a senha cadastrada para sua disciplina.';
+    if(document.documentElement.dataset.kaClient==='ceii'){
+      const nome = document.getElementById('avNome');
+      nome.readOnly = true;
+      nome.autocomplete = 'off';
+      nome.placeholder = 'Selecione sua disciplina';
+      nome.value = email;
+    }
   };
 
   // === Login ===
@@ -5545,6 +5552,7 @@ setTimeout(()=>{
       alert('O acesso do Firebase ainda está carregando. Tente novamente em alguns segundos.'); return;
     }
     const disciplina = document.getElementById('avSupervisao').value;
+    avMostrarConta();
     const nome = document.getElementById('avNome').value.trim();
     const senha = document.getElementById('avSenha').value;
     if(!disciplina){ alert('Selecione sua disciplina.'); return; }
