@@ -235,3 +235,17 @@ body.ka-pro .ka-pro-health button{padding:8px 12px;margin:5px 7px 5px 0;backgrou
 @media(prefers-reduced-motion:reduce){body.ka-pro *,body.ka-pro *::before,body.ka-pro *::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
 @media print{html body.ka-pro.ka-app-layout>.wrap{margin-left:0!important;margin-right:0!important;padding-left:0!important;padding-right:0!important;width:100%!important;max-width:none!important;transition:none!important;animation:none!important}}
 @media print{body.ka-pro{background:#fff!important;font-size:10pt!important}.ka-pro-topbar,.ka-pro-preview-banner,.ka-pro-tools,.ka-pro-health,body.ka-pro>header,body.ka-pro .tabs,body.ka-pro .ka-menu-toggle,body.ka-pro .ka-mobile-title,body.ka-pro #kaV2ProjectBar{display:none!important}body.ka-pro>.wrap,body.ka-pro.ka-sidebar-collapsed>.wrap{margin:0!important;padding:0!important;width:100%!important}body.ka-pro .card,body.ka-pro .control-card{box-shadow:none!important;break-inside:avoid}body.ka-pro #view-dashboard .cc-hero-grid{grid-template-columns:1fr 1fr!important}body.ka-pro #view-dashboard .cc-kpi-grid{grid-template-columns:repeat(5,1fr)!important}body.ka-pro #view-dashboard .cc-performance-grid{grid-template-columns:1fr!important}body.ka-pro #view-dashboard .cc-command-time,body.ka-pro #view-dashboard .cc-details{display:block!important}body.ka-pro #activityTable{min-width:0!important;width:100%!important}body.ka-pro #activityTable :is(th,td){width:auto!important;font-size:8pt!important;padding:5px!important}body.ka-pro #view-report{width:100%!important;overflow:visible!important}}
+
+.ka-shutdown-control { background:#fff; border:1px solid #dbe6e2; border-radius:16px; padding:1rem; }
+.ka-shutdown-control > summary { cursor:pointer; color:#075c38; font-size:1rem; font-weight:800; }
+.ka-shutdown-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,22rem),1fr)); gap:.85rem; margin-top:1rem; }
+.ka-shutdown-grid > section { border:1px solid #e2ebe8; border-radius:12px; padding:.9rem; overflow-wrap:anywhere; }
+.ka-shutdown-grid h3, .ka-shutdown-control dialog h3 { margin:0 0 .6rem; font-size:1rem; }
+.ka-shutdown-grid article { border-top:1px solid #e2ebe8; padding:.65rem 0; }
+.ka-shutdown-grid article > div, .ka-shutdown-grid p { color:#485d56; font-size:.9rem; line-height:1.45; }
+.ka-shutdown-grid button, .ka-shutdown-control dialog button { margin:.3rem .45rem 0 0; }
+.ka-shutdown-control dialog { width:min(94vw,36rem); max-height:90vh; padding:1.2rem; border:1px solid #dbe6e2; border-radius:14px; }
+.ka-shutdown-control dialog::backdrop { background:rgb(0 23 16 / 45%); }
+.ka-shutdown-control form { display:grid; gap:.65rem; }
+.ka-shutdown-control form label { display:grid; gap:.2rem; }
+.ka-shutdown-control form input, .ka-shutdown-control form select, .ka-shutdown-control form textarea { min-width:0; width:100%; }

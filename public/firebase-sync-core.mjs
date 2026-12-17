@@ -13,6 +13,11 @@ export const ACTIVITY_PROGRESS_FIELDS = [
 
 export const SHARED_KEYS = [
   "schema",
+  "bloqueios",
+  "limpezas",
+  "desbloqueios",
+  "desbloqueioBaseName",
+  "shutdownControl",
   "meetingPlan",
   "progressSnapshots",
   "contatos",
@@ -63,11 +68,54 @@ export function sharedPart(value) {
   return {
     schema: typeof state.schema === "string" ? state.schema : "ka_gestao_paradas_v2",
     activities: [],
+    bloqueios: Array.isArray(state.bloqueios) ? clone(state.bloqueios) : [],
+    limpezas: Array.isArray(state.limpezas) ? clone(state.limpezas) : [],
+    desbloqueios: Array.isArray(state.desbloqueios) ? clone(state.desbloqueios) : [],
+    desbloqueioBaseName: typeof state.desbloqueioBaseName === "string" ? state.desbloqueioBaseName : "",
+    shutdownControl: Array.isArray(state.shutdownControl) ? clone(state.shutdownControl) : [],
     meetingPlan: Array.isArray(state.meetingPlan) ? clone(state.meetingPlan) : [],
     progressSnapshots: Array.isArray(state.progressSnapshots) ? clone(state.progressSnapshots.slice(-500)) : [],
     contatos: Array.isArray(state.contatos) ? clone(state.contatos) : [],
     refTime: typeof state.refTime === "string" ? state.refTime : "",
   };
+}
+
+export function shutdownIdOf(data) {
+  return data?.shutdownId || "";
+}
+
+export function canWriteShutdown(data, expectedId) {
+  return Boolean(data && !data.resetting && shutdownIdOf(data) === expectedId);
+}
+
+export function shutdownActivityIndex(entries) {
+  return Object.fromEntries(entries.map(({ id, activity }) => [id, normalizeDiscipline(activity.disciplina)]));
+}
+
+export function progressMatchesShutdown(activity, progress, shutdownId) {
+  return isAuthorizedDisciplineProgress(activity, progress) && shutdownIdOf(progress) === shutdownId;
+}
+
+export function activityInShutdownWindow(activity, window) {
+  if (!window?.start || !window?.finish) return true;
+  const start = Date.parse(activity.inicio);
+  const finish = Date.parse(activity.termino);
+  if (!Number.isFinite(start) || !Number.isFinite(finish)) return false;
+  return finish >= Date.parse(window.start) && start <= Date.parse(window.finish);
+}
+
+export function validateShutdownBackup(input) {
+  if (!input || !Array.isArray(input.activities)) throw new Error("JSON sem uma lista de atividades.");
+  const ids = new Set();
+  const activities = input.activities.map((activity) => {
+    const id = typeof activity?.id === "string" ? activity.id : "";
+    if (!id || id !== id.trim() || id.length > 160 || id === "." || id === ".." || id.includes("/") || ids.has(id)) {
+      throw new Error("O JSON tem identificadores inválidos ou repetidos.");
+    }
+    ids.add(id);
+    return normalizeActivity(activity);
+  });
+  return { ...sharedPart(input), activities };
 }
 
 export function bucketId(id) {
@@ -125,7 +173,7 @@ export function mergeProgressDocuments(documents, schema) {
   const latest = new Map();
   const versions = new Map();
   for (const [id, data] of documents) {
-    const entries = schema >= 3 ? (Array.isArray(data.entries) ? data.entries : []) : [data];
+    const entries = schema >= 3 && schema < 5 ? (Array.isArray(data.entries) ? data.entries : []) : [data];
     const documentTime = data.updatedAt?.toMillis?.() || Date.parse(data.updatedAt) || 0;
     for (const value of entries) {
       if (!value?.activityId) continue;
@@ -483,7 +531,7 @@ export function mergeSharedState(currentValue, baseValue, nextValue) {
   for (const key of changedSharedKeys(base, next)) {
     if (same(current[key], base[key]) || same(current[key], next[key])) merged[key] = clone(next[key]);
     else if (key === "progressSnapshots") merged[key] = mergeSnapshots(current[key], next[key]);
-    else if (["limpezas", "bloqueios", "desbloqueios", "contatos"].includes(key)) {
+    else if (["limpezas", "bloqueios", "desbloqueios", "contatos", "shutdownControl"].includes(key)) {
       const result = mergeKeyedCollection(current[key], base[key], next[key]);
       if (result.conflicts.length > 0) conflicts.push(...result.conflicts.map((field) => `${key}.${field}`));
       else merged[key] = result.value;
@@ -492,4 +540,70 @@ export function mergeSharedState(currentValue, baseValue, nextValue) {
   }
   merged.activities = [];
   return { merged, conflicts, changed: changedSharedKeys(current, merged) };
+}
+
+export function forecastShutdownActivities(activities, records, referenceTime) {
+  const minute = 60_000;
+  const activityById = new Map(activities.map((activity) => [activity.id, activity]));
+  const readinessById = new Map(records.filter((item) => item.type === "readiness").map((item) => [item.activityId, item]));
+  const cache = new Map();
+  const visiting = new Set();
+
+  function forecast(id) {
+    if (cache.has(id)) return cache.get(id);
+    const activity = activityById.get(id);
+    if (!activity || visiting.has(id)) return null;
+    const plannedStart = Date.parse(activity.inicio);
+    const plannedFinish = Date.parse(activity.termino);
+    if (!Number.isFinite(plannedStart) || !Number.isFinite(plannedFinish) || plannedFinish < plannedStart) return null;
+    const status = String(activity.status || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    const completed = status === "Concluida" || Number(activity.progresso) >= 100;
+    const cancelled = status === "Cancelada";
+    const actualStart = Date.parse(activity.inicioReal);
+    if (completed || cancelled) {
+      const actualFinish = Date.parse(activity.terminoReal);
+      const result = { start: Number.isFinite(actualStart) ? actualStart : plannedStart,
+        finish: Number.isFinite(actualFinish) ? actualFinish : plannedFinish,
+        driverId: id, completed, cancelled, estimated: !Number.isFinite(actualFinish) };
+      cache.set(id, result);
+      return result;
+    }
+    const readiness = readinessById.get(id);
+    const progress = Math.max(0, Math.min(100, Number(activity.progresso) || 0));
+    const started = Number.isFinite(actualStart) || progress > 0;
+    const duration = Number.isFinite(readiness?.remainingMinutes)
+      ? Math.max(0, readiness.remainingMinutes) * minute
+      : (plannedFinish - plannedStart) * (1 - progress / 100);
+    const releaseTime = Date.parse(readiness?.readyAt);
+    let start = started ? (Number.isFinite(actualStart) ? actualStart : plannedStart)
+      : Math.max(referenceTime, plannedStart, Number.isFinite(releaseTime) ? releaseTime : plannedStart);
+    let finish = Math.max(start, referenceTime) + duration;
+    let driverId = id;
+    visiting.add(id);
+    for (const predecessor of activity.predecessoras || []) {
+      const previous = forecast(predecessor.id);
+      if (!previous) { visiting.delete(id); return null; }
+      if (previous.cancelled) continue;
+      const offset = Number(predecessor.lagMin || 0) * minute;
+      const relation = predecessor.tipo || "TI";
+      const fromStart = ["II", "SS", "IT", "SF"].includes(relation);
+      const toFinish = ["TT", "FF", "IT", "SF"].includes(relation);
+      const required = (fromStart ? previous.start : previous.finish) + offset;
+      if (toFinish && required > finish) {
+        finish = required;
+        driverId = previous.driverId;
+      } else if (!toFinish && !started && required > start) {
+        start = required;
+        if (required + duration > finish) driverId = previous.driverId;
+        finish = Math.max(finish, required + duration);
+      }
+    }
+    visiting.delete(id);
+    const result = { start, finish, driverId, completed: false, cancelled: false, estimated: true };
+    cache.set(id, result);
+    return result;
+  }
+
+  for (const activity of activities) forecast(activity.id);
+  return cache;
 }

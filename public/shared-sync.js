@@ -4,6 +4,7 @@ import {
   getAuth,
   onAuthStateChanged,
   setPersistence,
+  signInAnonymously,
   signInWithEmailAndPassword,
   signOut,
 } from "https://www.gstatic.com/firebasejs/12.16.0/firebase-auth.js";
@@ -16,6 +17,7 @@ import {
   getDocsFromCache,
   getDocsFromServer,
   initializeFirestore,
+  limit,
   persistentLocalCache,
   persistentMultipleTabManager,
   query,
@@ -34,7 +36,13 @@ import {
   buildBuckets,
   clone,
   disciplineEmail,
-  isAuthorizedDisciplineProgress,
+  activityInShutdownWindow,
+  canWriteShutdown,
+  forecastShutdownActivities,
+  progressMatchesShutdown,
+  shutdownActivityIndex,
+  shutdownIdOf,
+  validateShutdownBackup,
   normalizeActivity,
   normalizeDiscipline,
   progressDisciplineId,
@@ -45,7 +53,7 @@ import {
   sharedPart,
   splitActivityChanges,
   upsertProgressEntries,
-} from "./firebase-sync-core.mjs?v=20261111-progress-blocks-1";
+} from "./firebase-sync-core.mjs?v=controle-parada-1";
 import {
   ECONOMIC_FULL_REFRESH_MS,
   ECONOMIC_REFRESH_MS,
@@ -83,6 +91,7 @@ import {
   const legacyProgressRef = collection(db, "ka_discipline_progress_v2");
   const progressGroupsRef = collection(db, "ka_discipline_progress_groups_v3");
   const disciplineProgressRef = collection(db, "ka_discipline_progress_v4");
+  const scopedProgressRef = collection(db, "ka_shutdown_progress_v5");
   const ECONOMIC_CACHE_KEY = "ka_economic_sync_v4";
 
   let operator = false;
@@ -117,6 +126,8 @@ import {
   let progressDocuments = new Map();
   let readBudget = { serverReads: 0, queries: 0, cacheLoads: 0, lastRefreshAt: 0 };
   let firstServerRefreshComplete = false;
+  let hasServerState = false;
+  let requireFreshState = false;
 
   function setInitialSyncPending(pending) {
     document.body?.classList.toggle("ka-sync-awaiting-online", Boolean(pending));
@@ -356,6 +367,8 @@ import {
           refTime: document.getElementById("refTime")?.value || "",
         };
     state.exportedAt = new Date().toISOString();
+    state.shutdownControl = clone(window.kaShutdownControl || []);
+    state.shutdownId = shutdownIdOf(remoteStateData);
     state.contatos = typeof window.pcmGetContatos === "function" ? window.pcmGetContatos() : [];
     return state;
   }
@@ -379,6 +392,7 @@ import {
   }
 
   function applySharedFields(state) {
+    window.kaShutdownControl = clone(state.shutdownControl || []);
     if (Array.isArray(state.bloqueios)) window.bloqueios = state.bloqueios.map((item) => ({ ...item }));
     if (Array.isArray(state.limpezas)) window.limpezas = state.limpezas.map((item) => ({ ...item }));
     if (Array.isArray(state.meetingPlan)) window.meetingPlan = clone(state.meetingPlan);
@@ -405,6 +419,7 @@ import {
     if (typeof window.renderAll === "function") window.renderAll();
     if (typeof window.avRefreshAccess === "function") window.avRefreshAccess();
     if (typeof window.updateHeaderTimestamp === "function") window.updateHeaderTimestamp();
+    window.dispatchEvent(new Event("ka:shutdown-state"));
   }
 
   function applyFullState(state, versions) {
@@ -427,21 +442,27 @@ import {
     }
   }
 
-  function assembleRemoteState() {
+  function assembleRemoteState(includeOutsideWindow = false) {
     if (!remoteStateData) return null;
     const expected = Number(remoteStateData.bucketCount || BUCKET_COUNT);
     if (remoteBuckets.size < expected) return null;
+    if (remoteStateData.resetting) return null;
+    const shutdownId = shutdownIdOf(remoteStateData);
+    const scope = remoteStateData.baseState?.shutdownControl?.find((record) => record.id === "shutdown-window");
     const entries = [];
     remoteBuckets.forEach((bucket) => {
+      if (shutdownIdOf(bucket) !== shutdownId) return;
       (Array.isArray(bucket.entries) ? bucket.entries : []).forEach((entry) => entries.push(entry));
     });
     entries.sort((left, right) => Number(left.position || 0) - Number(right.position || 0));
     const versions = new Map();
-    const activitiesFromBuckets = entries.map((entry) => {
+    const selectedEntries = includeOutsideWindow ? entries : entries.filter((entry) => activityInShutdownWindow(entry.activity, scope));
+    if (!includeOutsideWindow) window.kaShutdownExcludedCount = entries.length - selectedEntries.length;
+    const activitiesFromBuckets = selectedEntries.map((entry) => {
       versions.set(entry.id, Number(entry.revision || 1));
       const activity = normalizeActivity(entry.activity);
       const progress = remoteProgress.get(String(activity.id));
-      if (isAuthorizedDisciplineProgress(activity, progress)) {
+      if (progressMatchesShutdown(activity, progress, shutdownId)) {
         activity.progresso = Math.max(0, Math.min(100, Number(progress.progresso || 0)));
         activity.status = String(progress.status || activity.status || "Não iniciada");
         activity.obs = String(progress.obs ?? activity.obs ?? "");
@@ -453,12 +474,18 @@ import {
         }
         activity.autoProgress = false;
         activity.updatedBy = String(progress.updatedBy || "");
-        activity.updatedAt = progress.updatedAt || activity.updatedAt;
+        activity.updatedAt = progress.updatedAt?.toDate?.().toISOString() || progress.updatedAt || activity.updatedAt;
       }
       return activity;
     });
+    const shared = sharedPart(remoteStateData.baseState);
+    if (!shutdownId) {
+      for (const key of ["bloqueios","limpezas","desbloqueios","desbloqueioBaseName"]) {
+        if (!Object.hasOwn(remoteStateData.baseState || {}, key)) delete shared[key];
+      }
+    }
     return {
-      state: { ...sharedPart(remoteStateData.baseState), activities: activitiesFromBuckets },
+      state: { ...shared, activities: activitiesFromBuckets },
       versions,
       signature: JSON.stringify({
         stateRevision: remoteStateData.revision || 0,
@@ -470,8 +497,12 @@ import {
 
   function applyAvailableRemote() {
     if (!stateLoaded || !bucketsLoaded || !progressLoaded) return;
+    if (remoteStateData?.resetting) {
+      setStatus("Limpeza em andamento. Aguarde a confirmação online.", "pending");
+      return;
+    }
     if (!remoteStateData) {
-      if (operator && !initializing) initializeRemote();
+      if (operator && hasServerState && !initializing) initializeRemote();
       else if (!operator) setStatus("Online · aguardando a primeira carga do operador", "pending");
       return;
     }
@@ -484,7 +515,7 @@ import {
       pendingRemote = true;
       return;
     }
-    if (typeof window.kaAvancoHasPendingEdits === "function" && window.kaAvancoHasPendingEdits()) {
+    if (!requireFreshState && typeof window.kaAvancoHasPendingEdits === "function" && window.kaAvancoHasPendingEdits()) {
       pendingRemote = true;
       const count = typeof window.kaAvancoPendingCount === "function" ? window.kaAvancoPendingCount() : 1;
       setStatus(`Atualização online aguardando você finalizar ${count} edição(ões)`, "pending");
@@ -492,6 +523,7 @@ import {
     }
     if (assembled.signature !== lastRemoteSignature) {
       applyFullState(assembled.state, assembled.versions);
+      requireFreshState = false;
       lastRemoteSignature = assembled.signature;
     }
     pendingRemote = false;
@@ -508,15 +540,17 @@ import {
     initializing = true;
     setStatus("Criando a primeira base compartilhada...", "pending");
     try {
-      const initial = buildState();
-      const buckets = buildBuckets(initial.activities);
+      await requireShutdownRules();
+      const shutdownId = crypto.randomUUID();
       await runTransaction(db, async (transaction) => {
         const current = await transaction.get(stateRef);
         if (current.exists()) return;
         transaction.set(stateRef, {
-          baseState: sharedPart(initial),
+          baseState: sharedPart({}),
           bucketCount: BUCKET_COUNT,
-          progressSchema: 4,
+          progressSchema: 5,
+          shutdownId,
+          mutationId: crypto.randomUUID(),
           revision: 1,
           updatedAt: serverTimestamp(),
           updatedBy: operatorName,
@@ -525,7 +559,9 @@ import {
         for (let index = 0; index < BUCKET_COUNT; index += 1) {
           const id = String(index).padStart(2, "0");
           transaction.set(doc(bucketsRef, id), {
-            entries: buckets.get(id) || [],
+            entries: [],
+            activityIndex: {},
+            shutdownId,
             revision: 1,
             updatedAt: serverTimestamp(),
             updatedBy: operatorName,
@@ -543,62 +579,104 @@ import {
   }
 
   async function clearSharedActivities() {
-    if (!operator) throw new Error("Acesso de operador necessÃ¡rio");
-    if (saving) throw new Error("Aguarde a sincronizaÃ§Ã£o atual terminar");
+    if (!operator || !hasServerState) throw new Error("Entre como administrador e confirme a conexão.");
+    if (saving || dirty || pendingActivitySave || refreshing) throw new Error("Aguarde a sincronização antes de limpar.");
+    const expectedId = shutdownIdOf(remoteStateData);
+    const shutdownId = remoteStateData?.resetting ? expectedId : crypto.randomUUID();
     saving = true;
-    dirty = false;
-    setStatus("Apagando as atividades da base compartilhada...", "pending");
+    setStatus("Limpando a base operacional...", "pending");
     try {
+      await requireShutdownRules();
       await runTransaction(db, async (transaction) => {
-        const ids = Array.from({ length: BUCKET_COUNT }, (_, index) => String(index).padStart(2, "0"));
-        const [stateSnapshot, ...bucketSnapshots] = await Promise.all([
-          transaction.get(stateRef),
-          ...ids.map((id) => transaction.get(doc(bucketsRef, id))),
-        ]);
-        ids.forEach((id, index) => {
-          const snapshot = bucketSnapshots[index];
-          const data = snapshot.exists() ? snapshot.data() : {};
-          transaction.set(doc(bucketsRef, id), {
-            ...data,
-            entries: [],
-            revision: Number(data.revision || 0) + 1,
-            updatedAt: serverTimestamp(),
-            updatedBy: operatorName || "Operador PCM",
-            editorSessionId,
-          });
+        const [state, ...buckets] = await Promise.all([transaction.get(stateRef), ...bucketRefs().map((ref) => transaction.get(ref))]);
+        const online = state.data();
+        if (shutdownIdOf(online) !== expectedId || !online) throw new Error("A parada ativa mudou. Atualize o painel.");
+        if (online.resetting) return;
+        transaction.set(stateRef, {
+          ...editorMetadata(), shutdownId, resetting: true, mutationId: crypto.randomUUID(),
+          baseState: sharedPart({}), bucketCount: BUCKET_COUNT, progressSchema: 5, revision: Number(online.revision || 0) + 1,
         });
-        if (stateSnapshot.exists()) {
-          const state = stateSnapshot.data();
-          transaction.set(stateRef, {
-            ...state,
-            revision: Number(state.revision || 0) + 1,
-            updatedAt: serverTimestamp(),
-            updatedBy: operatorName || "Operador PCM",
-            editorSessionId,
-          });
-        }
+        buckets.forEach((bucket) => transaction.set(bucket.ref, {
+          ...editorMetadata(), shutdownId, entries: [], activityIndex: {}, revision: Number(bucket.data()?.revision || 0) + 1,
+        }));
       });
-      applyingRemote = true;
-      try {
-        window.activities = [];
-        baselineActivities = new Map();
-        localStorage.setItem("painel_parada_atividades", "[]");
-        refreshEmbeddedAndUi();
-      } finally {
-        applyingRemote = false;
+      for (const collectionRef of [legacyProgressRef, progressGroupsRef, disciplineProgressRef, scopedProgressRef]) {
+        await purgeProgressCollection(collectionRef, shutdownId);
       }
-      lastRemoteSignature = "";
-      setStatus(`Online Â· ${operatorName} Â· base de atividades vazia`, "online");
-      if (typeof window.showSaveToast === "function") window.showSaveToast("âœ“ Atividades removidas da base compartilhada");
-      return true;
+      await runTransaction(db, async (transaction) => {
+        const snapshot = await transaction.get(stateRef);
+        const data = snapshot.data();
+        if (shutdownIdOf(data) !== shutdownId) throw new Error("A sessão de limpeza mudou.");
+        if (data.resetting) transaction.set(stateRef, {
+          ...data, ...editorMetadata(), resetting: false, mutationId: crypto.randomUUID(), revision: data.revision + 1,
+        });
+      });
     } finally {
       saving = false;
-      dirty = false;
-      if (pendingRemote) applyAvailableRemote();
+      await refreshFromServer({manual: true, forceFull: true});
+    }
+    if (shutdownIdOf(remoteStateData) !== shutdownId || remoteStateData.resetting) throw new Error("Confirmação da limpeza pendente.");
+    return true;
+  }
+
+  async function requireShutdownRules() {
+    await getDocsFromServer(query(scopedProgressRef, limit(1)));
+  }
+
+  function editorMetadata() {
+    return {updatedAt: serverTimestamp(), updatedBy: operatorName || "Operador PCM", editorSessionId};
+  }
+
+  function bucketRefs() {
+    return Array.from({ length: BUCKET_COUNT }, (_, index) => doc(bucketsRef, String(index).padStart(2, "0")));
+  }
+
+  async function purgeProgressCollection(collectionRef, shutdownId) {
+    for (;;) {
+      const page = await getDocsFromServer(query(collectionRef, limit(200)));
+      if (page.empty) return;
+      const deleted = await runTransaction(db, async (transaction) => {
+        const state = (await transaction.get(stateRef)).data();
+        if (!state?.resetting || shutdownIdOf(state) !== shutdownId) return false;
+        page.forEach((item) => transaction.delete(item.ref));
+        return true;
+      });
+      if (!deleted) return;
     }
   }
 
-  async function saveActivityChanges(changes) {
+  async function restoreShutdownBackup(input) {
+    if (!operator || !hasServerState || saving || dirty || pendingActivitySave) throw new Error("Aguarde a sincronização e entre como administrador.");
+    const shutdownId = shutdownIdOf(remoteStateData);
+    if (!shutdownId) throw new Error("A restauração exige uma nova base vazia.");
+    const backup = validateShutdownBackup(input);
+    const buckets = buildBuckets(backup.activities);
+    saving = true;
+    try {
+      await runTransaction(db, async (transaction) => {
+        const [state, ...snapshots] = await Promise.all([transaction.get(stateRef), ...bucketRefs().map((ref) => transaction.get(ref))]);
+        const data = state.data();
+        if (!canWriteShutdown(data, shutdownId) || snapshots.some((bucket) => bucket.data()?.entries?.length)
+          || !same(sharedPart(data.baseState), sharedPart({}))) {
+          throw new Error("Restaure apenas em uma base nova e vazia.");
+        }
+        transaction.set(stateRef, { ...data, ...editorMetadata(), baseState: sharedPart(backup),
+          mutationId: crypto.randomUUID(), revision: data.revision + 1 });
+        snapshots.forEach((bucket) => {
+          const entries = buckets.get(bucket.id) || [];
+          transaction.set(bucket.ref, {
+            ...editorMetadata(), shutdownId, entries, activityIndex: shutdownActivityIndex(entries),
+            revision: Number(bucket.data()?.revision || 0) + 1,
+          });
+        });
+      });
+    } finally {
+      saving = false;
+    }
+    return refreshFromServer({manual: true, forceFull: true});
+  }
+
+  async function saveActivityChanges(changes, shutdownId) {
     if (changes.length === 0) return { conflicts: [] };
     const grouped = new Map();
     changes.forEach((change) => {
@@ -608,7 +686,8 @@ import {
     });
     const ids = Array.from(grouped.keys());
     const result = await runTransaction(db, async (transaction) => {
-      const snapshots = await Promise.all(ids.map((id) => transaction.get(doc(bucketsRef, id))));
+      const [state, ...snapshots] = await Promise.all([transaction.get(stateRef), ...ids.map((id) => transaction.get(doc(bucketsRef, id)))]);
+      if (!canWriteShutdown(state.data(), shutdownId)) throw new Error("A parada ativa mudou. Atualize o painel.");
       const conflicts = [];
       ids.forEach((id, bucketIndex) => {
         const snapshot = snapshots[bucketIndex];
@@ -646,6 +725,7 @@ import {
         if (changed) {
           transaction.set(doc(bucketsRef, id), {
             entries,
+            ...(shutdownId ? { shutdownId, activityIndex: shutdownActivityIndex(entries) } : {}),
             revision: Number(data.revision || 0) + 1,
             updatedAt: serverTimestamp(),
             updatedBy: operatorName,
@@ -661,6 +741,14 @@ import {
     const deletedChanges = changes.filter((change) => change.deleted);
     if (deletedChanges.length > 0) {
       await Promise.allSettled(deletedChanges.map(async (change) => {
+        if (shutdownId) {
+          const ref = doc(scopedProgressRef, change.id);
+          await runTransaction(db, async (transaction) => {
+            const [state, progress] = await Promise.all([transaction.get(stateRef), transaction.get(ref)]);
+            if (canWriteShutdown(state.data(), shutdownId) && shutdownIdOf(progress.data()) === shutdownId) transaction.delete(ref);
+          });
+          return;
+        }
         await deleteDoc(doc(legacyProgressRef, encodeURIComponent(String(change.id))));
         if (progressSchema < 3) return;
         const discipline = change.base?.disciplina || "";
@@ -692,12 +780,13 @@ import {
     return result;
   }
 
-  async function saveSharedChanges(currentShared) {
+  async function saveSharedChanges(currentShared, expectedShutdown) {
     if (baselineSharedState && same(baselineSharedState, currentShared)) return { conflicts: [] };
     return runTransaction(db, async (transaction) => {
       const snapshot = await transaction.get(stateRef);
       if (!snapshot.exists()) throw new Error("A base online ainda não foi criada");
       const data = snapshot.data();
+      if (!canWriteShutdown(data, expectedShutdown)) throw new Error("A parada ativa mudou. Atualize o painel.");
       const onlineShared = sharedPart(data.baseState);
       const sameEditorSession = Boolean(
         editorSessionId && data.editorSessionId === editorSessionId,
@@ -710,9 +799,15 @@ import {
             currentShared,
           );
       if (merged.conflicts.length > 0) return { conflicts: merged.conflicts };
+      if (!expectedShutdown) {
+        for (const key of ["bloqueios","limpezas","desbloqueios","desbloqueioBaseName"]) {
+          if (!Object.hasOwn(data.baseState || {}, key)) delete merged.merged[key];
+        }
+      }
       transaction.set(stateRef, {
         ...data,
         baseState: merged.merged,
+        ...(expectedShutdown ? { mutationId: crypto.randomUUID() } : {}),
         bucketCount: BUCKET_COUNT,
         revision: Number(data.revision || 0) + 1,
         updatedAt: serverTimestamp(),
@@ -724,13 +819,14 @@ import {
   }
 
   async function saveRemote() {
-    if (!operator || applyingRemote) return;
+    if (!operator || applyingRemote || !hasServerState || requireFreshState || remoteStateData?.resetting) return;
     if (saving) {
       dirty = true;
       return;
     }
     saving = true;
     dirty = false;
+    const shutdownId = shutdownIdOf(remoteStateData);
     const shouldSaveActivities = pendingActivitySave;
     pendingActivitySave = false;
     setStatus("Sincronizando alterações...", "pending");
@@ -742,17 +838,22 @@ import {
         : [];
       const separatedChanges = splitActivityChanges(changes);
       const currentShared = sharedPart(buildState());
+      if (!shutdownId) {
+        for (const key of ["bloqueios","limpezas","desbloqueios","desbloqueioBaseName"]) {
+          if (!Object.hasOwn(remoteStateData?.baseState || {}, key)) currentShared[key] = baselineSharedState?.[key] ?? sharedPart({})[key];
+        }
+      }
       const hadSharedChanges = !baselineSharedState || !same(baselineSharedState, currentShared);
       const hadChanges = separatedChanges.structural.length > 0
         || separatedChanges.progress.length > 0
         || hadSharedChanges;
       const activityResult = shouldSaveActivities
-        ? await saveActivityChanges(separatedChanges.structural)
+        ? await saveActivityChanges(separatedChanges.structural, shutdownId)
         : { conflicts: [] };
       if (shouldSaveActivities && activityResult.conflicts.length === 0) {
         baselineActivities = confirmActivityChanges(baselineActivities, separatedChanges.structural);
         for (const progressChange of separatedChanges.progress) {
-          await saveDisciplineProgress(progressChange.id, progressChange.patch);
+          await saveDisciplineProgress(progressChange.id, progressChange.patch, shutdownId);
         }
         // Confirme a imagem completa exibida no navegador. Isso impede que o
         // mesmo avanco, ja salvo na colecao da disciplina, volte a ser tratado
@@ -772,7 +873,7 @@ import {
           });
         });
       }
-      const sharedResult = await saveSharedChanges(currentShared);
+      const sharedResult = await saveSharedChanges(currentShared, shutdownId);
       const conflicts = [...activityResult.conflicts, ...sharedResult.conflicts];
       if (conflicts.length > 0) {
         saveConflicted = true;
@@ -806,7 +907,7 @@ import {
   }
 
   function scheduleSave(delay, includeActivities) {
-    if (!operator || applyingRemote) return;
+    if (!operator || applyingRemote || !hasServerState || requireFreshState || remoteStateData?.resetting) return;
     if (includeActivities === true) pendingActivitySave = true;
     dirty = true;
     if (saveTimer) clearTimeout(saveTimer);
@@ -817,7 +918,7 @@ import {
   }
 
   async function flushSharedChanges() {
-    if (!operator) throw new Error("Acesso de edição necessário");
+    if (!operator || !hasServerState || requireFreshState || remoteStateData?.resetting) throw new Error("Aguarde o carregamento da base online.");
     if (saveTimer) {
       clearTimeout(saveTimer);
       saveTimer = null;
@@ -833,10 +934,11 @@ import {
     return true;
   }
 
-  async function saveDisciplineProgress(activityId, patch) {
+  async function saveDisciplineProgress(activityId, patch, shutdownId = shutdownIdOf(remoteStateData)) {
     const activity = (Array.isArray(window.activities) ? window.activities : [])
       .find((item) => String(item.id) === String(activityId));
     if (!activity) throw new Error("Atividade não encontrada na base online");
+    if (!hasServerState || requireFreshState || remoteStateData?.resetting || shutdownId !== shutdownIdOf(remoteStateData)) throw new Error("Aguarde o carregamento da parada ativa.");
     const expectedKey = normalizeDiscipline(activity.disciplina);
     const expectedEmail = disciplineEmail(activity.disciplina);
     if (!operator) {
@@ -845,7 +947,9 @@ import {
         throw new Error("Esta atividade pertence a outra disciplina");
       }
     }
-    const progress = Math.max(0, Math.min(100, Number(patch?.progresso || 0)));
+    const numericProgress = Number(patch?.progresso || 0);
+    if (!Number.isFinite(numericProgress)) throw new Error("Informe um avanço numérico.");
+    const progress = Math.max(0, Math.min(100, numericProgress));
     const status = String(patch?.status || "Não iniciada");
     const observation = String(patch?.obs || "").slice(0, 4000);
     const updater = String(patch?.updatedBy || disciplineSession?.name || operatorName || "Editor").slice(0, 80);
@@ -883,7 +987,13 @@ import {
     setStatus(`Salvando avanço de ${activity.disciplina}...`, "pending");
     try {
       await runTransaction(db, async (transaction) => {
-        if (useGroupedProgress) {
+        const online = await transaction.get(stateRef);
+        if (!canWriteShutdown(online.data(), shutdownId)) throw new Error("A parada ativa mudou. Atualize o painel.");
+        if (shutdownId) {
+          transaction.set(doc(scopedProgressRef, activity.id), {
+            ...progressValue, shutdownId, bucketId: bucketId(activity.id), editorUid: auth.currentUser.uid, updatedAt: serverTimestamp(),
+          });
+        } else if (useGroupedProgress) {
           const dedicatedDoc = progressSchema >= 4 ? doc(disciplineProgressRef, storageIds[1]) : null;
           const [snapshot, dedicatedSnapshot] = await Promise.all([
             transaction.get(progressDoc),
@@ -910,7 +1020,7 @@ import {
           transaction.set(progressDoc, { ...progressValue, updatedAt: serverTimestamp() });
         }
       });
-      remoteProgress.set(String(activity.id), progressValue);
+      remoteProgress.set(String(activity.id), { ...progressValue, ...(shutdownId ? { shutdownId } : {}) });
       progressRevision += 1;
       lastRemoteSignature = "";
       activity.progresso = progress;
@@ -1000,18 +1110,24 @@ import {
     const cleanName = String(name || "").trim().slice(0, 80);
     if (!email) throw new Error("Selecione uma disciplina");
     if (!cleanName) throw new Error("Informe seu nome");
-    if (!password) throw new Error("Informe a senha da disciplina");
+    const passwordless = window.kaPasswordlessFieldAccess;
+    if (!passwordless && !password) throw new Error("Informe a senha da disciplina");
     setStatus(`Validando acesso de ${cleanDiscipline}...`, "pending");
     try {
       await setPersistence(auth, browserLocalPersistence);
-      const credential = await signInWithEmailAndPassword(auth, email, password);
-      if (credential.user.email !== email) throw new Error("Conta incompatível com a disciplina");
+      if (passwordless) {
+        if (!auth.currentUser?.isAnonymous) await signInAnonymously(auth);
+      } else {
+        const credential = await signInWithEmailAndPassword(auth, email, password);
+        if (credential.user.email !== email) throw new Error("Conta incompatível com a disciplina");
+      }
       editorSessionId = createEditorSessionId();
       disciplineSession = {
         discipline: cleanDiscipline,
         key: normalizeDiscipline(cleanDiscipline),
         email,
         name: cleanName,
+        anonymous: passwordless,
       };
       disciplineEditor = true;
       operator = false;
@@ -1026,6 +1142,7 @@ import {
       return { ...disciplineSession };
     } catch (error) {
       console.error("Discipline login failed", error);
+      if (passwordless) throw new Error("O acesso sem senha não está disponível. Confira a conexão e a configuração de acesso do Firebase.");
       setStatus("Senha incorreta ou conta da disciplina não cadastrada", "error");
       throw new Error(`Não foi possível entrar em ${cleanDiscipline}. Confira a senha e o cadastro ${email} no Firebase.`);
     }
@@ -1069,6 +1186,7 @@ import {
   }
 
   function progressReference(schema) {
+    if (schema >= 5) return scopedProgressRef;
     if (schema >= 4) return disciplineProgressRef;
     if (schema >= 3) return progressGroupsRef;
     return legacyProgressRef;
@@ -1236,11 +1354,29 @@ import {
     }
     try {
       const previousSchema = progressSchema;
+      const previousId = shutdownIdOf(remoteStateData);
       const stateSnapshot = await getDocFromServer(stateRef);
       recordDocumentRead();
       remoteStateData = stateSnapshot.exists() ? stateSnapshot.data() : null;
       stateLoaded = true;
       progressSchema = Number(remoteStateData?.progressSchema || 4);
+      const generationChanged = previousId !== shutdownIdOf(remoteStateData);
+      if (generationChanged || remoteStateData?.resetting) {
+        if (disciplineSession && !disciplineSession.anonymous) {
+          disciplineEditor = false;
+          disciplineSession = null;
+          try { localStorage.removeItem("ka_discipline_session"); } catch {}
+          publishDisciplineSession();
+        }
+        if (saveTimer) clearTimeout(saveTimer);
+        saveTimer = null;
+        dirty = false;
+        pendingActivitySave = false;
+        requireFreshState = true;
+        lastBucketTimestamp = null;
+        lastProgressTimestamp = null;
+      }
+      window.kaPasswordlessFieldAccess = Boolean(shutdownIdOf(remoteStateData) && !remoteStateData?.resetting);
 
       const metadata = cacheMetadata();
       if (!lastBucketTimestamp && metadata.bucketUpdatedAtMs) {
@@ -1250,7 +1386,7 @@ import {
         lastProgressTimestamp = Timestamp.fromMillis(Math.max(0, Number(metadata.progressUpdatedAtMs) - 1));
       }
       const expectedBuckets = Number(remoteStateData?.bucketCount || BUCKET_COUNT);
-      const forceFull = Boolean(options.forceFull)
+      const forceFull = generationChanged || requireFreshState || Boolean(options.forceFull)
         || shouldRunFullRefresh(metadata.fullCompletedAt)
         || remoteBuckets.size < expectedBuckets;
       const fullProgress = forceFull || previousSchema !== progressSchema || !lastProgressTimestamp
@@ -1275,10 +1411,11 @@ import {
       lastRemoteSignature = "";
       saveCacheMetadata(forceFull);
       publishReadBudget();
+      hasServerState = true;
       firstServerRefreshComplete = true;
       setInitialSyncPending(false);
       applyAvailableRemote();
-      if (progressSchema < 4 && operator) migrateProgressToV4(progressSnapshot, progressSchema);
+      if (progressSchema < 4 && operator && !remoteStateData?.resetting) migrateProgressToV4(progressSnapshot, progressSchema);
       return true;
     } catch (error) {
       console.error("Economic Firebase refresh failed", error);
@@ -1339,6 +1476,31 @@ import {
       adminButton.title = "Entrar com a conta segura de edição";
     }
     window.kaClearSharedActivities = clearSharedActivities;
+    window.kaRestoreShutdownBackup = restoreShutdownBackup;
+    window.kaShutdownBackup = async () => {
+      if (!operator || saving || dirty || pendingActivitySave) throw new Error("Aguarde a confirmação das alterações antes de baixar o JSON.");
+      const refreshed = await refreshFromServer({manual: true, forceFull: true});
+      const assembled = refreshed && assembleRemoteState(true);
+      if (!assembled || remoteStateData?.resetting) throw new Error("Não foi possível conferir toda a base online. Tente novamente.");
+      return {...buildState(), ...assembled.state, schema:"ka_shutdown_backup_v1"};
+    };
+    window.kaCanImportShutdownActivity = (activity) => activityInShutdownWindow(activity,
+      remoteStateData?.baseState?.shutdownControl?.find((record) => record.id === "shutdown-window"));
+    window.kaForecastShutdownActivities = forecastShutdownActivities;
+    window.kaSetShutdownControl = async (records) => {
+      if (!operator || !hasServerState || requireFreshState || remoteStateData?.resetting) throw new Error("A base de edição está indisponível.");
+      const previous = window.kaShutdownControl;
+      window.kaShutdownControl = clone(records);
+      try {
+        const saved = await flushSharedChanges();
+        await refreshFromServer({manual:true});
+        return saved;
+      } catch (error) {
+        window.kaShutdownControl = previous;
+        window.dispatchEvent(new Event("ka:shutdown-state"));
+        throw error;
+      }
+    };
     window.kaSaveSharedNow = flushSharedChanges;
     window.kaScheduleSharedSave = scheduleSave;
     window.kaLoginDiscipline = loginDiscipline;
@@ -1352,7 +1514,7 @@ import {
     if (user && !operator) {
       try {
         const saved = JSON.parse(localStorage.getItem("ka_discipline_session") || "null");
-        if (saved?.email === user.email) {
+        if (saved && (saved.email === user.email || (saved.anonymous && user.isAnonymous))) {
           disciplineSession = saved;
           disciplineEditor = true;
         }

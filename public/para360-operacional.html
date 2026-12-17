@@ -456,11 +456,12 @@ body.ka-sync-awaiting-online .view.active::before{
     <input id="csvFile" type="file" accept=".csv,.txt" style="display:none" onchange="importCSV(event)">
     <button class="secondary" onclick="downloadTemplate()">Baixar modelo CSV</button>
     <button class="secondary" onclick="exportCSV()">Exportar CSV</button>
-    <button class="secondary" onclick="exportJSON()">Exportar JSON</button>
+    <button class="secondary" onclick="exportJSON()">Baixar backup JSON</button>
+    <button class="secondary" onclick="loadJSONPrompt()">Restaurar backup JSON</button>
     <button class="ghost" onclick="toggleMeetingMode()">Abrir modo reunião</button>
     <button class="ok" onclick="window.print()">Imprimir / PDF</button>
     
-    <button class="danger" onclick="clearAll()">Limpar tudo</button>
+    <button class="danger" onclick="clearAll()">Limpar base operacional</button>
     <span class="small-muted" id="saveInfo">Salvo localmente em 20:57</span>
   </div>
 
@@ -854,17 +855,17 @@ body.ka-sync-awaiting-online .view.active::before{
         <span class="avanco-login-ico">📈</span>
         <div>
           <h2 style="margin:0;color:#00693C">Atualização de Avanço</h2>
-          <span class="small-muted">Selecione sua disciplina e use a senha correspondente. Serão exibidas somente as atividades autorizadas para esse acesso.</span>
+          <span id="avAccessHelp" class="small-muted">Selecione sua disciplina e use a senha correspondente. Serão exibidas somente as atividades autorizadas para esse acesso.</span>
         </div>
       </div>
       <div style="display:flex;flex-direction:column;gap:10px;margin-top:14px">
         <label for="avSupervisao" style="font-size:11px;font-weight:800;color:#40506A">Disciplina</label>
-        <select id="avSupervisao" onchange="avMostrarConta()"><option value="">Carregando disciplinas...</option></select>
+        <select id="avSupervisao" onchange="avMostrarConta(); if(window.kaPasswordlessFieldAccess && this.value) avEntrar()"><option value="">Carregando disciplinas...</option></select>
         <label for="avNome" style="font-size:11px;font-weight:800;color:#40506A">Usuário da disciplina</label>
         <input id="avNome" type="text" autocomplete="off" placeholder="Selecione sua disciplina" readonly>
         <label for="avSenha" style="font-size:11px;font-weight:800;color:#40506A">Senha da disciplina</label>
         <input id="avSenha" type="password" autocomplete="current-password" placeholder="Digite a senha">
-        <button class="small ok" onclick="avEntrar()" style="margin-top:8px;padding:12px;font-size:13px">🔐 Entrar na disciplina</button>
+        <button id="avEnterButton" class="small ok" onclick="avEntrar()" style="margin-top:8px;padding:12px;font-size:13px">🔐 Entrar na disciplina</button>
       </div>
       <div class="admin-hide" style="display:none!important">
         <strong style="font-size:12px;color:#00693C">👑 Painel do administrador</strong>
@@ -3038,20 +3039,22 @@ function mergeImportedOM(existingItems,importedItems){
 }
 window.kaMergeImportedOM=mergeImportedOM;
 
+function decodeCsv(buffer){
+  const bytes = new Uint8Array(buffer);
+  if(bytes[0] === 0xFF && bytes[1] === 0xFE) return new TextDecoder('utf-16le').decode(bytes);
+  if(bytes[0] === 0xFE && bytes[1] === 0xFF) return new TextDecoder('utf-16be').decode(bytes);
+  try{
+    return new TextDecoder('utf-8', {fatal:true}).decode(bytes);
+  }catch(error){
+    return new TextDecoder('windows-1252').decode(bytes);
+  }
+}
+
 function importCSV(ev){
   const file=ev.target.files[0]; if(!file) return;
   const reader=new FileReader();
   reader.onload=()=>{
-    let text;
-    try {
-      const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
-      text = utf8Decoder.decode(reader.result);
-    } catch(e) {
-      const winDecoder = new TextDecoder('windows-1252');
-      text = winDecoder.decode(reader.result);
-      console.log('CSV decodificado como Windows-1252 (ANSI)');
-    }
-    if(text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+    const text = decodeCsv(reader.result);
     const imported=parseCSV(text);
     if(!imported.length){ alert('Não consegui identificar atividades no CSV. Confira o cabeçalho.'); return; }
     const withDates = imported.filter(a => a.inicio && a.termino).length;
@@ -3092,7 +3095,7 @@ function downloadTemplate(){
     ['10','4500012345','Elétrica','Subestação','SE1810','Bloqueio e liberação','Equipe Elétrica','25/07/2026 07:00','25/07/2026 08:00','','Não iniciada','0','Alta','Não','Sim','4','',''],
     ['20','','Mecânica','Britagem','CN01','Troca de componente','Equipe Mecânica','25/07/2026 08:00','25/07/2026 12:00','10TI','Não iniciada','0','Alta','Sim','Não','12','','']
   ];
-  downloadFile('modelo_atividades_parada.csv', rows.map(r=>r.map(csvEscape).join(';')).join('\n'), 'text/csv;charset=utf-8');
+  downloadActivitiesCsv('modelo_atividades_parada.csv', rows);
 }
 function exportCSV(){
   ensureActivityCodes();
@@ -3100,11 +3103,21 @@ function exportCSV(){
   const rows=[head].concat(activities.map(a=>[
     activityCode(a),normalizeOM(a.om),a.disciplina,a.area,a.equipamento,a.atividade,a.responsavel,a.inicio,a.termino,predecessorNotation(a),a.status,getEffectiveStatus(a),a.progresso,a.criticidade,a.extraEscopo||'Não',a.caminhoCritico||'Não',a.hh,atrasoMin(a),a.obs,a.acao
   ]));
-  downloadFile('atividades_parada_export.csv', rows.map(r=>r.map(csvEscape).join(';')).join('\n'), 'text/csv;charset=utf-8');
+  downloadActivitiesCsv('atividades_parada_export.csv', rows);
 }
-function exportJSON(){  
-  const banco = (typeof montarBancoSharePoint === 'function') ? montarBancoSharePoint() : {activities,refTime:$('refTime').value,exportedAt:new Date().toISOString()};
-  downloadFile('painel\_parada\_backup.json', JSON.stringify(banco,null,2), 'application/json');  
+function downloadActivitiesCsv(filename, rows){
+  const csv = rows.map(row => row.map(csvEscape).join(';')).join('\r\n');
+  downloadFile(filename, '\uFEFF' + csv, 'text/csv;charset=utf-8');
+}
+async function exportJSON(){
+  try {
+    const banco = typeof window.kaShutdownBackup === 'function' ? await window.kaShutdownBackup()
+      : typeof montarBancoSharePoint === 'function' ? montarBancoSharePoint()
+      : {activities,refTime:$('refTime').value,exportedAt:new Date().toISOString()};
+    downloadFile('painel_parada_backup.json', JSON.stringify(banco,null,2), 'application/json');
+  } catch(error) {
+    alert(error.message || 'Não foi possível baixar o backup.');
+  }
 }
 function loadJSONPrompt(){
   const input=document.createElement('input');
@@ -3112,9 +3125,15 @@ function loadJSONPrompt(){
   input.onchange=e=>{
     const f=e.target.files[0]; if(!f) return;
     const r=new FileReader();
-    r.onload=()=>{
+    r.onload=async()=>{
       try{
         const data=JSON.parse(r.result);
+        if(typeof window.kaRestoreShutdownBackup==="function"){
+          if(!confirm("Restaurar este arquivo em uma base online vazia?")) return;
+          const refreshed=await window.kaRestoreShutdownBackup(data);
+          alert(refreshed ? "Backup restaurado e conferido online." : "A gravação terminou. Atualize o painel para conferir a restauração.");
+          return;
+        }
         const arr=Array.isArray(data)?data:data.activities;
         if(!Array.isArray(arr)) throw new Error('JSON inválido');
         activities=arr.map(a=>({...a,id:a.id||uid(),extraEscopo:a.extraEscopo||'Não',predecessoras:normalizePredecessors(a.predecessoras)})); ensureActivityCodes();
@@ -3149,15 +3168,15 @@ function loadLocal(){
   $('refTime').value = localStorage.getItem('painel_parada_refTime_TESTE_LOCAL') || '';
 }
 async function clearAll(){
-  if(typeof window.kaClearSharedActivities === 'function'){
-    if(!confirm('Isso apagará TODAS as atividades da base compartilhada para iniciar um novo projeto. Limpezas e desbloqueios serão mantidos. Deseja continuar?')) return;
-    try{
+  if (typeof window.kaClearSharedActivities === "function") {
+    const confirmation = prompt("A limpeza apaga os registros operacionais de todos os dispositivos. Baixe e confira o backup JSON antes. Para confirmar, digite LIMPAR.");
+    if (confirmation !== "LIMPAR") return;
+    try {
       await window.kaClearSharedActivities();
       renderAll();
-      alert('Todas as atividades foram removidas da base compartilhada. O novo projeto pode ser importado.');
-    }catch(error){
-      console.error(error);
-      alert('Não foi possível apagar a base online. Nenhuma atividade foi removida neste navegador.');
+      alert("Base operacional zerada. Você já pode importar ou restaurar a próxima parada.");
+    } catch (error) {
+      alert(error.message || "Limpeza pendente. Confira a conexão e o status da base.");
     }
     return;
   }
@@ -3388,13 +3407,7 @@ function importBloqueiosCSV(ev){
   const file = ev.target.files[0]; if(!file) return;
   const reader = new FileReader();
   reader.onload = () => {
-    let text;
-    try {
-      text = new TextDecoder('utf-8', {fatal:true}).decode(reader.result);
-    } catch(e){
-      text = new TextDecoder('windows-1252').decode(reader.result);
-    }
-    if(text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+    const text = decodeCsv(reader.result);
     const sep = (text.split('\n')[0].match(/;/g)||[]).length >= (text.split('\n')[0].match(/,/g)||[]).length ? ';' : ',';
     const rows = [];
     let row=[], cell='', inQ=false;
@@ -5317,7 +5330,7 @@ setTimeout(()=>{
     const reader = new FileReader();
     reader.onload = function(e){
       try{
-        const txt = String(e.target.result||'').replace(/^\uFEFF/,'');
+        const txt = decodeCsv(e.target.result);
         const lines = txt.split(/\r?\n/).filter(l=>l.trim());
         if(!lines.length){ alert('Arquivo vazio.'); return; }
         const sep = lines[0].includes(';') ? ';' : ',';
@@ -5347,7 +5360,7 @@ setTimeout(()=>{
       }catch(err){ alert('Erro ao importar: '+err.message); }
       evt.target.value='';
     };
-    reader.readAsText(file,'UTF-8');
+    reader.readAsArrayBuffer(file);
   };
   function parseCSVLine(line, sep){
     const out=[]; let cur=''; let inQ=false;
@@ -5539,11 +5552,16 @@ setTimeout(()=>{
     const disciplina = document.getElementById('avSupervisao').value;
     const nome = avMostrarConta();
     const senha = document.getElementById('avSenha').value;
+    const passwordless = Boolean(window.kaPasswordlessFieldAccess);
     if(!disciplina){ alert('Selecione sua disciplina.'); return; }
     if(!nome){ alert('Esta disciplina não possui uma conta de acesso válida.'); return; }
-    if(!senha){ alert('Informe a senha da disciplina.'); return; }
+    if(!passwordless && !senha){ alert('Informe a senha da disciplina.'); return; }
     try{
-      await window.kaLoginDiscipline(disciplina, senha, nome);
+      const select = document.getElementById("avSupervisao");
+      if(select.disabled) return;
+      select.disabled = true;
+      try { await window.kaLoginDiscipline(disciplina, senha, passwordless ? disciplina : nome); }
+      finally { select.disabled = false; }
       document.getElementById('avSenha').value='';
       avRenderAll();
     }catch(error){ alert(error.message||'Não foi possível entrar.'); }
@@ -5666,8 +5684,9 @@ setTimeout(()=>{
         return true;
       });
     }
-    // Ordenar por início planejado
-    lista.sort((a,b)=>String(a.inicio||'').localeCompare(String(b.inicio||'')));
+    const priorities = {"Em andamento": 0, "Atrasada": 1, "Não iniciada": 2, "Concluída": 3};
+    const priority = activity => priorities[window.getEffectiveStatus?.(activity)] ?? 2;
+    lista.sort((a,b)=>priority(a)-priority(b)||String(a.inicio||'').localeCompare(String(b.inicio||'')));
 
     meta.textContent = lista.length + ' de ' + atividadesDaSup().length + ' atividade(s)';
 
@@ -5851,6 +5870,15 @@ setTimeout(()=>{
     const login = document.getElementById('avancoLogin');
     const edicao = document.getElementById('avancoEdicao');
     if(!login || !edicao) return;
+    const passwordless = Boolean(window.kaPasswordlessFieldAccess);
+    for (const id of ["avNome", "avSenha", "avEnterButton"]) {
+      document.getElementById(id).hidden = passwordless;
+      const label = document.querySelector('label[for="' + id + '"]');
+      if (label) label.hidden = passwordless;
+    }
+    document.getElementById("avAccessHelp").textContent = passwordless
+      ? "Selecione a disciplina para lançar o avanço em campo."
+      : "Selecione sua disciplina e use a senha correspondente.";
     if(isAdmin()){
       const disciplinas = Array.from(new Set((window.activities||[]).map(a=>a.disciplina).filter(Boolean)));
       let nome = 'Editor geral';
@@ -7659,9 +7687,7 @@ setInterval(function(){ try{ updateHeaderTimestamp(); }catch(e){} }, 30000);
     const input=event&&event.target; const file=input&&input.files&&input.files[0]; if(!file) return;
     try{
       const buffer=await file.arrayBuffer();
-      let text=new TextDecoder('utf-8').decode(buffer);
-      if(text.includes('\uFFFD')) text=new TextDecoder('windows-1252').decode(buffer);
-      const records=parseDesbloqueiosCSV(text);
+      const records=parseDesbloqueiosCSV(decodeCsv(buffer));
       const imported=csvToDesbloqueios(records,file.name);
       if(!imported.length){alert('Nenhum desbloqueio válido foi encontrado. Use o botão “Baixar modelo CSV” e mantenha pelo menos Equipamento ou Horário de desbloqueio.');return;}
       if(!confirm('Substituir a base atual de '+desbloqueios.length+' registros por '+imported.length+' registros do arquivo “'+file.name+'”?')) return;
@@ -8924,6 +8950,9 @@ setInterval(function(){ try{ updateHeaderTimestamp(); }catch(e){} }, 30000);
       const key=codeKey(c);
       if(seen.has(key))errors.push('ID duplicado no CSV: '+c+' (linhas '+seen.get(key)+' e '+row+').');else seen.set(key,row);
       if(existing.has(key))errors.push('ID '+c+' já existe na parada atual.');
+      if(window.kaCanImportShutdownActivity && !window.kaCanImportShutdownActivity(a)){
+        errors.push('Linha '+row+' · ID '+c+': atividade fora da janela da parada ativa ou sem datas válidas.');
+      }
       if(a.__unresolvedPreds&&a.__unresolvedPreds.length)errors.push('Linha '+row+' · '+c+': predecessora(s) não encontrada(s): '+a.__unresolvedPreds.join(', ')+'.');
     });
     return errors;
@@ -8933,9 +8962,7 @@ setInterval(function(){ try{ updateHeaderTimestamp(); }catch(e){} }, 30000);
     const file=ev&&ev.target&&ev.target.files?ev.target.files[0]:null;if(!file)return;
     const reader=new FileReader();
     reader.onload=()=>{
-      let csvText;
-      try{csvText=new TextDecoder('utf-8',{fatal:true}).decode(reader.result);}catch(e){csvText=new TextDecoder('windows-1252').decode(reader.result);}
-      if(csvText&&csvText.charCodeAt(0)===0xFEFF)csvText=csvText.slice(1);
+      const csvText = decodeCsv(reader.result);
       const imported=manualParseCSV(csvText);
       if(!imported.length){alert('Não consegui identificar atividades no CSV. Confira o cabeçalho.');ev.target.value='';return;}
       const errors=validateImport(imported);
@@ -9206,5 +9233,5 @@ setInterval(function(){ try{ updateHeaderTimestamp(); }catch(e){} }, 30000);
   body:not(.ka-dashboard-pdf) .report-section:last-child{break-inside:avoid!important;page-break-inside:avoid!important}
 }
 </style>
-<script type="module" src="/shared-sync.js?v=20261111-progress-blocks-1"></script>
+<script type="module" src="/shared-sync.js?v=controle-parada-1"></script>
 </body></html>
