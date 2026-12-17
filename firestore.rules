@@ -4,7 +4,7 @@ service cloud.firestore {
   match /databases/{database}/documents {
     function isSharedEditor() {
       return request.auth != null
-        && request.auth.token.email == "operador@ka-paradas.app";
+        && request.auth.token.get("email", "") == "operador@ka-paradas.app";
     }
 
     function hasAuditMetadata() {
@@ -15,17 +15,40 @@ service cloud.firestore {
         && request.resource.data.updatedAt == request.time;
     }
 
+    function shutdownState() {
+      return get(/databases/$(database)/documents/ka_free_state_v2/current).data;
+    }
+
+    function shutdownStateAfter() {
+      return getAfter(/databases/$(database)/documents/ka_free_state_v2/current).data;
+    }
+
+    function legacyShutdown() {
+      return shutdownState().get("shutdownId", "") == "";
+    }
+
     // Dashboard e Curva S permanecem públicos. A mesma conta de editor pode
     // ser usada em vários computadores; conflitos são resolvidos por atividade.
     match /ka_free_state_v2/{document} {
       allow read: if true;
-      allow create, update: if isSharedEditor() && hasAuditMetadata();
+      allow create: if document == "current" && isSharedEditor() && hasAuditMetadata();
+      allow update: if document == "current" && isSharedEditor() && hasAuditMetadata()
+        && (resource.data.get("shutdownId", "") == ""
+          || (request.resource.data.shutdownId is string
+            && request.resource.data.shutdownId.size() > 0
+            && request.resource.data.mutationId is string
+            && request.resource.data.mutationId != resource.data.mutationId));
       allow delete: if false;
     }
 
     match /ka_free_activity_buckets_v2/{document} {
       allow read: if true;
-      allow create, update: if isSharedEditor() && hasAuditMetadata();
+      allow create, update: if isSharedEditor() && hasAuditMetadata()
+        && (shutdownStateAfter().get("shutdownId", "") == ""
+          || (request.resource.data.shutdownId == shutdownStateAfter().shutdownId
+            && request.resource.data.activityIndex is map
+            && (!shutdownStateAfter().get("resetting", false)
+              || (request.resource.data.entries.size() == 0 && request.resource.data.activityIndex.size() == 0))));
       allow delete: if false;
     }
 
@@ -34,7 +57,7 @@ service cloud.firestore {
     // de aplicar o registro sobre a base principal.
     match /ka_discipline_progress_v2/{document} {
       allow read: if true;
-      allow create, update: if request.auth != null
+      allow create, update: if request.auth != null && legacyShutdown()
         && request.resource.data.keys().hasOnly([
           "activityId", "disciplineKey", "disciplineName", "editorEmail",
           "progresso", "status", "obs", "inicioReal", "terminoReal", "updatedBy", "editorSessionId", "updatedAt"
@@ -63,7 +86,7 @@ service cloud.firestore {
     // documentos individuais. A colecao v2 permanece como recuperacao.
     match /ka_discipline_progress_groups_v3/{document} {
       allow read: if true;
-      allow create, update: if request.auth != null
+      allow create, update: if request.auth != null && legacyShutdown()
         && request.resource.data.keys().hasOnly([
           "disciplineKey", "disciplineName", "editorEmail", "entries",
           "updatedBy", "editorSessionId", "updatedAt"
@@ -87,7 +110,7 @@ service cloud.firestore {
     // reduzindo drasticamente as leituras geradas por ouvintes em tempo real.
     match /ka_discipline_progress_v4/{document} {
       allow read: if true;
-      allow create, update: if request.auth != null
+      allow create, update: if request.auth != null && legacyShutdown()
         && request.resource.data.keys().hasOnly([
           "disciplineKey", "disciplineName", "editorEmail", "entries",
           "updatedBy", "editorSessionId", "updatedAt"
@@ -104,6 +127,35 @@ service cloud.firestore {
         && request.resource.data.updatedAt == request.time
         && (isSharedEditor() || request.resource.data.editorEmail == request.auth.token.email);
       allow delete: if isSharedEditor();
+    }
+
+    match /ka_shutdown_progress_v5/{activityId} {
+      allow read: if true;
+      allow create, update: if request.auth != null
+        && (isSharedEditor() || request.auth.token.firebase.sign_in_provider == "anonymous")
+        && validShutdownProgress(activityId, request.resource.data);
+      allow delete: if isSharedEditor();
+    }
+
+    function validShutdownProgress(activityId, progress) {
+      let state = shutdownState();
+      let bucket = get(/databases/$(database)/documents/ka_free_activity_buckets_v2/$(progress.bucketId)).data;
+      return progress.keys().hasOnly(["activityId", "shutdownId", "bucketId", "disciplineKey", "disciplineName",
+          "editorEmail", "editorUid", "progresso", "status", "obs", "inicioReal", "terminoReal",
+          "updatedBy", "editorSessionId", "updatedAt"])
+        && hasAuditMetadata()
+        && !state.get("resetting", false)
+        && progress.shutdownId == state.shutdownId && bucket.shutdownId == state.shutdownId
+        && progress.activityId == activityId && progress.editorUid == request.auth.uid
+        && bucket.activityIndex.get(activityId, "") == progress.disciplineKey
+        && progress.disciplineKey is string && progress.disciplineKey.size() > 0
+        && progress.disciplineName is string && progress.disciplineName.size() <= 200
+        && progress.editorEmail is string && progress.editorEmail.size() <= 200
+        && progress.progresso is number && progress.progresso >= 0 && progress.progresso <= 100
+        && progress.status in ["Não iniciada", "Em andamento", "Concluída", "Impedida", "Atrasada", "Cancelada"]
+        && progress.obs is string && progress.obs.size() <= 4000
+        && progress.inicioReal is string && progress.inicioReal.size() <= 40
+        && progress.terminoReal is string && progress.terminoReal.size() <= 40;
     }
 
     // Documentos antigos da trava são mantidos inacessíveis e deixam de ser
