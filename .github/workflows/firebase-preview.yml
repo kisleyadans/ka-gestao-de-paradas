@@ -19,3 +19,9 @@ jobs:
       - run: npm ci
       - run: npm run build:github-pages
       - run: npm test
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Validar as regras com Firebase emulado
+        run: npx --yes firebase-tools@15.24.0 emulators:exec --only auth,firestore --project demo-ka-paradas "node --test tests/firestore-rules.emulator.mjs"
