@@ -136,3 +136,274 @@
   }
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init);else init();
 })();
+
+(function () {
+  "use strict";
+  const byId = id => document.getElementById(id);
+  const formatDate = new Intl.DateTimeFormat("pt-BR", {dateStyle:"short",timeStyle:"short"});
+  const clock = value => Number.isFinite(value) ? formatDate.format(new Date(value)) : "A confirmar";
+  const readinessFields = {team:"Equipe", materials:"Material", tools:"Ferramental", access:"Acesso", release:"Liberação"};
+  const types = {milestone:"Marco de entrega", readiness:"Prontidão da frente", decision:"Decisão do turno", scope:"Mudança de escopo"};
+  const causes = ["Liberação", "Recursos", "Planejamento", "Retrabalho", "Escopo", "Outra"];
+  const nextHours = 6;
+  let root;
+  let status;
+  let body;
+  let dialog;
+  let editor;
+  let editedId;
+  let mode;
+
+  function element(tag, value, parent) {
+    const node = document.createElement(tag);
+    if (value !== null) node.textContent = value;
+    if (parent) parent.append(node);
+    return node;
+  }
+
+  function button(label, parent, action) {
+    const node = element("button", label, parent);
+    node.type = "button";
+    node.className = "secondary";
+    node.addEventListener("click", action);
+    return node;
+  }
+
+  const records = () => window.kaShutdownControl || [];
+  const activities = () => window.activities || [];
+  const isAdmin = () => document.body.classList.contains("admin-mode") && typeof window.kaSetShutdownControl === "function";
+  const labelActivity = a => [a.codigo, a.equipamento, a.atividade].filter(Boolean).join(" · ");
+  const reference = () => {
+    const configured = Date.parse(byId("refTime")?.value);
+    return Number.isFinite(configured) ? configured : Date.now();
+  };
+
+  function section(label, parent) {
+    const node = element("section", null, parent);
+    element("h3", label, node);
+    return node;
+  }
+
+  function line(parent, title, detail) {
+    const item = element("article", null, parent);
+    element("strong", title, item);
+    if (detail) element("div", detail, item);
+    return item;
+  }
+
+  function editButton(item, parent, text = "Editar") {
+    if (isAdmin()) button(text, parent, () => openEditor(item.type, item));
+  }
+
+  function render() {
+    if (!root || !body) return;
+    body.replaceChildren();
+    const list = activities();
+    const data = records();
+    const now = reference();
+    const activityById = new Map(list.map(a => [a.id, a]));
+    const readinessById = new Map(data.filter(a => a.type === "readiness").map(a => [a.activityId, a]));
+    const forecast = window.kaForecastShutdownActivities?.(list, data, now) || new Map();
+    const scope = data.find(item => item.id === "shutdown-window");
+    const active = section("Parada ativa", body);
+    const scopeLabel = scope ? scope.name + " · " + clock(Date.parse(scope.start)) + " a " + clock(Date.parse(scope.finish))
+      : "Base operacional em uso";
+    line(active, scopeLabel, window.kaShutdownExcludedCount
+      ? window.kaShutdownExcludedCount + " atividade(s) fora da janela da parada. Confira as datas." : "");
+    if (isAdmin()) button("Definir janela da parada", active, () => openEditor("window", scope));
+
+    const milestones = section("Marcos e previsão de retorno", body);
+    const configuredMarcos = data.filter(item => item.type === "milestone").sort((a,b) => a.deadline.localeCompare(b.deadline));
+    if (!configuredMarcos.length) element("p", "Cadastre os marcos e vincule as atividades que determinam cada entrega.", milestones);
+    for (const item of configuredMarcos) {
+      const target = forecast.get(item.activityId);
+      const estimated = item.actual ? Date.parse(item.actual) : target?.finish;
+      const risk = Number.isFinite(estimated) ? Math.round((estimated - Date.parse(item.deadline)) / 60_000) : null;
+      const driver = activityById.get(target?.driverId);
+      const delta = risk === null ? "impacto a confirmar" : risk > 0 ? "+" + risk + " min" : "no prazo";
+      const suffix = item.actual ? "Realizado " : "Previsão ";
+      const row = line(milestones, item.name + " · " + item.area,
+        "Linha de base " + clock(Date.parse(item.baselineDeadline || item.deadline)) + " · Marco " + clock(Date.parse(item.deadline))
+        + " · " + suffix + clock(estimated) + " · " + delta);
+      element("div", [driver && labelActivity(driver), item.owner, item.criterion].filter(Boolean).join(" · "), row);
+      editButton(item,row);
+    }
+    if (isAdmin()) button("Adicionar marco", milestones, () => openEditor("milestone"));
+
+    const readiness = section("Prontidão das próximas " + nextHours + " horas", body);
+    const upcoming = list.filter(a => {
+      const result = forecast.get(a.id);
+      const start = result?.start ?? Date.parse(a.inicio);
+      return !result?.completed && !result?.cancelled && start <= now + nextHours * 3_600_000
+        && (result?.finish ?? Date.parse(a.termino)) >= now;
+    }).sort((a,b) => {
+      const first = readinessById.get(a.id);
+      const second = readinessById.get(b.id);
+      return Number(isReady(first)) - Number(isReady(second)) || String(a.inicio).localeCompare(String(b.inicio));
+    });
+    const max = 15;
+    if (!upcoming.length) element("p", "Nenhuma frente prevista para essa janela.", readiness);
+    for (const activity of upcoming.slice(0,max)) {
+      const item = readinessById.get(activity.id);
+      const pending = Object.entries(readinessFields).filter(([key]) => item?.[key] !== "Confirmado").map(([,title]) => title);
+      const summary = pending.length ? "A confirmar " + pending.join(", ") : "Prontidão confirmada";
+      const row = line(readiness, labelActivity(activity),
+        [activity.area, clock(forecast.get(activity.id)?.start ?? Date.parse(activity.inicio)), summary, item?.owner, item?.deadline && clock(Date.parse(item.deadline))].filter(Boolean).join(" · "));
+      if (item?.note) element("div",item.note,row);
+      editButton({type:"readiness", activityId:activity.id, ...item}, row, "Revisar prontidão");
+    }
+    if (upcoming.length > max) element("p", "Mostrando " + max + " de " + upcoming.length + " frentes.", readiness);
+    if (isAdmin()) button("Selecionar outra atividade", readiness, () => openEditor("readiness"));
+
+    const handover = section("Decisões e passagem de turno", body);
+    const actions = data.filter(item => item.type === "decision" || item.type === "scope");
+    const pendingActions = actions.filter(item => item.status !== "Encerrada").sort((a,b) => a.deadline.localeCompare(b.deadline));
+    if (!pendingActions.length) element("p", "Nenhuma decisão em aberto.", handover);
+    for (const action of pendingActions) addAction(handover, action);
+    if (isAdmin()) {
+      button("Registrar decisão", handover, () => openEditor("decision"));
+      button("Registrar mudança de escopo", handover, () => openEditor("scope"));
+    }
+
+    const analysis = section("Encerramento e causas dos desvios", body);
+    const completed = actions.filter(item => item.status === "Encerrada");
+    const totals = new Map();
+    for (const item of completed) {
+      if (item.cause) totals.set(item.cause, (totals.get(item.cause) || 0) + Number(item.impactMinutes || 0));
+    }
+    if (!completed.length) element("p", "As decisões encerradas e os impactos registrados aparecem aqui.", analysis);
+    for (const [cause, minutes] of [...totals].sort((a,b)=>b[1]-a[1])) line(analysis, cause, minutes + " min registrados");
+    for (const action of completed) addAction(analysis, action);
+  }
+
+  function isReady(record) {
+    return Object.keys(readinessFields).every(key => record?.[key] === "Confirmado");
+  }
+
+  function addAction(parent, item) {
+    const impact = Number.isFinite(item.impactMinutes) ? item.impactMinutes + " min" : "";
+    const row = line(parent, types[item.type] + " · " + item.name,
+      [item.status,item.owner,clock(Date.parse(item.deadline)),impact,item.cause].filter(Boolean).join(" · "));
+    if (item.note) element("div",item.note,row);
+    editButton(item,row);
+  }
+
+  function field(record, name, label, type = "text", required = false, options = []) {
+    const wrapper = element("label", label, editor);
+    const input = element(type === "select" ? "select" : type === "textarea" ? "textarea" : "input", null, wrapper);
+    input.name = name;
+    input.required = required;
+    if (type === "select") {
+      element("option", "Selecionar", input).value = "";
+      for (const option of options) {
+        const [value, text] = Array.isArray(option) ? option : [option,option];
+        element("option", text, input).value = value;
+      }
+    } else if (type === "number") {
+      input.type = "number"; input.min = "0"; input.max = "10080";
+    } else if (type === "textarea") {
+      input.maxLength = 500;
+    } else {
+      input.type = type; input.maxLength = 160;
+    }
+    input.value = record?.[name] ?? "";
+  }
+
+  function openEditor(type, record) {
+    if (!isAdmin()) return;
+    editor.replaceChildren();
+    status.textContent = "";
+    mode = type;
+    editedId = record?.id || "";
+    element("h3", types[type] || "Janela da parada", editor);
+    if (type === "window") {
+      field(record,"name","Nome da parada","text",true);
+      field(record,"start","Início da janela","datetime-local",true);
+      field(record,"finish","Fim da janela","datetime-local",true);
+      element("p","A janela filtra o painel atual pela interseção com o cronograma. Confirme o período com a operação antes de salvar.",editor);
+    } else if (type === "milestone" || type === "readiness") {
+      const options = activities().map(a => [a.id,labelActivity(a)]);
+      field(record,"activityId","Atividade associada","select",true,options);
+      field(record,"owner","Responsável","text",true);
+      field(record,"deadline",type === "milestone" ? "Prazo do marco" : "Prazo para resolver pendências","datetime-local",true);
+      if (type === "milestone") {
+        field(record,"name","Marco","text",true);
+        field(record,"area","Área","text",true);
+        field(record,"criterion","Critério de conclusão","textarea",true);
+        field(record,"actual","Entrega real","datetime-local");
+      } else {
+        for (const [key,label] of Object.entries(readinessFields)) field(record,key,label,"select",false,["Confirmado","Pendente","Bloqueado"]);
+        field(record,"readyAt","Previsão de liberação","datetime-local");
+        field(record,"remainingMinutes","Duração restante em minutos","number");
+        field(record,"note","Pendências e próxima ação","textarea");
+      }
+    } else {
+      field(record,"name","Assunto","text",true);
+      field(record,"owner","Responsável","text",true);
+      field(record,"deadline","Horário-limite","datetime-local",true);
+      field(record,"status","Situação","select",true,["Aberta","Em análise","Aprovada","Recusada","Encerrada"]);
+      field(record,"impactMinutes","Impacto em minutos","number");
+      field(record,"cause","Causa","select",false,causes);
+      field(record,"note","Decisão, ação ou lição para a próxima parada","textarea",true);
+    }
+    const controls = element("div",null,editor);
+    const save = element("button","Salvar online",controls);
+    save.type = "submit";
+    button("Fechar",controls,()=>dialog.close());
+    dialog.showModal();
+  }
+
+  async function saveRecord(event) {
+    event.preventDefault();
+    if (!isAdmin()) return;
+    const values = Object.fromEntries(new FormData(editor));
+    if (mode === "window" && values.finish <= values.start) {
+      status.textContent = "O fim da janela precisa ser posterior ao início."; return;
+    }
+    for (const name of ["impactMinutes","remainingMinutes"]) {
+      if (values[name] === "") delete values[name];
+      else if (values[name] != null) values[name] = Number(values[name]);
+    }
+    const id = mode === "window" ? "shutdown-window" : mode === "readiness" ? "ready:" + values.activityId : editedId || crypto.randomUUID();
+    const previous = records().find(item => item.id === id);
+    if (mode === "milestone") values.baselineDeadline = previous?.baselineDeadline || previous?.deadline || values.deadline;
+    const next = [...records().filter(item=>item.id !== id), {...values, id, type:mode, updatedAt:new Date().toISOString()}];
+    const save = editor.querySelector("button[type=submit]");
+    save.disabled = true;
+    status.textContent = "Salvando...";
+    try {
+      await window.kaSetShutdownControl(next);
+      dialog.close();
+      byId("kaShutdownControlStatus").textContent = "Controle de turno salvo online.";
+    } catch (error) {
+      status.textContent = error.message || "Não foi possível salvar.";
+    } finally {
+      save.disabled = false;
+    }
+  }
+
+  function init() {
+    const header = document.querySelector("#view-dashboard .cc-command-header");
+    if (!header || byId("kaShutdownControl")) return;
+    root = document.createElement("details");
+    root.id = "kaShutdownControl";
+    root.className = "ka-shutdown-control no-print";
+    element("summary","Controle de turno e retorno por área",root);
+    const feedback = element("p","",root);
+    feedback.id = "kaShutdownControlStatus";
+    feedback.setAttribute("role","status");
+    body = element("div",null,root);
+    body.className = "ka-shutdown-grid";
+    dialog = element("dialog",null,root);
+    status = element("p","",dialog);
+    status.setAttribute("role","status");
+    editor = element("form",null,dialog);
+    editor.addEventListener("submit",saveRecord);
+    header.after(root);
+    root.addEventListener("toggle",()=>{if(root.open) render();});
+    window.addEventListener("ka:shutdown-state",()=>{if(root.open) render();});
+  }
+
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded",init);
+  else init();
+})();
