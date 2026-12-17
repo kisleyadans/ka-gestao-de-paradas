@@ -5,6 +5,7 @@ import vm from "node:vm";
 import {
   disciplineEmail, normalizeDiscipline, progressDisciplineId,
   progressGroupId, progressStorageIds, upsertProgressEntries, mergeProgressDocuments,
+  shutdownIdOf, canWriteShutdown,
 } from "../public/firebase-sync-core.mjs";
 
 const source = await readFile(new URL("../public/shared-sync.js", import.meta.url), "utf8");
@@ -18,13 +19,14 @@ function harness(documents) {
   const context = vm.createContext({
     console, window: { activities: [{ id: "NEW", disciplina: "Operação" }] },
     normalizeDiscipline, disciplineEmail, progressStorageIds, progressGroupId, upsertProgressEntries,
+    shutdownIdOf, canWriteShutdown, hasServerState:true, requireFreshState:false, remoteStateData:{}, stateRef:"state",
     operator: true, disciplineEditor: false, disciplineSession: null, operatorName: "Teste",
     editorSessionId: "regression-test", progressSchema: 4, disciplineProgressRef: "v4",
     progressGroupsRef: "v3", legacyProgressRef: "v2", db: {}, remoteProgress: new Map(),
     progressRevision: 0, lastRemoteSignature: "", setStatus() {}, timeLabel: () => "12:00",
     doc: (collection, id) => `${collection}/${id}`, serverTimestamp: () => "SERVER_TIME",
     runTransaction: async (_db, action) => action({
-      get: async (id) => ({ exists: () => documents.has(id), data: () => documents.get(id) }),
+      get: async (id) => ({ exists: () => documents.has(id), data: () => id === "state" ? {} : documents.get(id) }),
       set: (id, value) => {
         assert.ok(value.entries.length <= 1000, "deployed rules reject >1000 entries");
         assert.ok(Buffer.byteLength(JSON.stringify(value)) < 1048576, "Firestore document limit");
